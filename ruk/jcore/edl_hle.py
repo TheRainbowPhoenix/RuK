@@ -20,7 +20,7 @@ class EDLServices:
     GINT = ('_waitevent', '_keydown', '_clearevents', '_edl_gint_cleanup',
             '_pollevent', '_rtc_get_time', '_edl_native_dgetpixel',
             '_edl_native_dsubimage', '_keypressed', '_rtc_ticks',
-            '_cleareventflips', '_keyreleased')
+            '_cleareventflips', '_keyreleased', '_edl_native_dpixel', '_edl_native_dline')
 
     def __init__(self, machine, root, executable, script=None, args=(), output=None):
         self.machine = machine
@@ -190,6 +190,35 @@ class EDLServices:
             return int.from_bytes(self.framebuffer[offset:offset + 2], 'big')
         self.framebuffer[offset:offset + 2] = (color & 65535).to_bytes(2, 'big')
 
+    def line(self, x1, y1, x2, y2, color):
+        if color == -1:
+            return
+        dx, dy = abs(x2 - x1), abs(y2 - y1)
+        if max(dx, dy) > 8192:
+            raise EDLServiceError('Excessive line length')
+        sx, sy = (1 if x2 >= x1 else -1), (1 if y2 >= y1 else -1)
+        x, y = x1, y1
+        self.pixel(x, y, color)
+        if dx >= dy:
+            cumul = dx // 2
+            for _ in range(1, dx):
+                x += sx
+                cumul += dy
+                if cumul > dx:
+                    cumul -= dx
+                    y += sy
+                self.pixel(x, y, color)
+        else:
+            cumul = dy // 2
+            for _ in range(1, dy):
+                y += sy
+                cumul += dx
+                if cumul > dy:
+                    cumul -= dy
+                    x += sx
+                self.pixel(x, y, color)
+        self.pixel(x2, y2, color)
+
     def rect(self, x, y, w, h, color):
         left, right = max(0, x), min(self.machine.width, x + w)
         top, bottom = max(0, y), min(self.machine.height, y + h)
@@ -312,6 +341,11 @@ class EDLServices:
                 return int(a in self.released_keys)
             elif name == '_edl_gint_cleanup':
                 self.held_keys.clear()
+            elif name == '_edl_native_dpixel':
+                if signed(c) != -1:
+                    self.pixel(signed(a), signed(b), signed(c))
+            elif name == '_edl_native_dline':
+                self.line(signed(a), signed(b), signed(c), signed(d), signed(self.arg(4)))
             elif name == '_edl_native_dgetpixel':
                 return self.pixel(signed(a), signed(b))
             elif name == '_edl_native_dsubimage':
