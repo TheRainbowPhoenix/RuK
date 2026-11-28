@@ -28,6 +28,10 @@ def decode(opcode):
         return f'dsp {opcode:04x}', 'DSP', frozenset(), frozenset(), frozenset()
     try:
         fmt, args = DISASM.disasm(opcode, trace_only=True)
+        if 'd' in args:
+            mnemonic = fmt.split(' ', 1)[0].lower()
+            scale = {'mov.w': 2, 'mov.l': 4, 'mova': 4}.get(mnemonic, 1)
+            args['d'] *= scale
         text = fmt.format(**args).lower()
     except (IndexError, KeyError, ValueError, TypeError):
         return f'unknown {opcode:04x}', '?', frozenset(), frozenset(), frozenset()
