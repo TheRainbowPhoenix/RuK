@@ -4,10 +4,9 @@ Every P-operation family the Sdsha decoder recognizes is implemented:
 unary ops (PABS/PNEG/PDEC/PINC/PRND/PCOPY/PSWAP/PDMSB), two-source
 arithmetic (PADD/PSUB/PSUBC/PADDC), logic (PAND/PXOR/POR), shifts
 (PSHL/PSHA register and immediate forms), PCMP, PMULS, PSTS/PLDS,
-PCLR, and the PADD/PSUB/PCLR ... PMULS bundles -- each with its base,
-DCT and DCF variants. All semantics were differentially verified
-against Sdsha.dll handler-by-handler (tools/compare_sdsha_pops.py,
-20k+ cases, zero mismatches).
+PCLR, and the PADD/PSUB/PCLR ... PMULS bundles. See
+tools/validate_dsp_execution.py and docs/dsp-execution-sweep.md for
+current differential results and gaps in the simulator reference.
 
 MOVS and X/Y moves use the extracted CPU73050 and Sdsha decoder tables.
 The DSP repeat loop (LDRS/LDRE/LDRC + DSR.DC) lives in cpu.py; DCT/DCF
@@ -196,9 +195,9 @@ def _dsp_write_flags(cpu, carry, negative, zero, overflow, gt=0, ge=0,
     """Update DSR and SR.T after an unconditional P-operation.
 
     The mask-selected flag lands in DSR.DC and N/Z/OF/GT in bits 4-7;
-    with the old DSR bit 8 set the same selector also drives SR.T and
-    the mirrors in bits 12-15.  Everything outside bits 0 and 4-7 is
-    preserved.  Conditional (DCT/DCF) forms skip this entirely.  gt/ge
+    when DSR bits 8-11 are nonzero, bits 12-15 mirror the arithmetic
+    flags; bit 8 also enables selection of SR.T. Conditional (DCT/DCF)
+    forms skip this entirely.  gt/ge
     follow per-family rules: arithmetic results use the signed 40-bit
     comparison, shifts force both to zero.
 
@@ -217,13 +216,15 @@ def _dsp_write_flags(cpu, carry, negative, zero, overflow, gt=0, ge=0,
     dsr = ((effective_overflow << 4) | (negative << 5) | (zero << 6) |
            (gt << 7) | dc)
     dsr |= old_dsr & ~0x1 if or_merge else old_dsr & ~0xF1
-    if old_dsr & 0x100:
-        selector = (old_dsr >> 9) & 7
-        t_bit = choices[selector]
-        if selector == 3 and overflow and (sr & 2):
-            t_bit = 1
-        cpu.regs['sr'] = (sr & ~1) | t_bit
+    if old_dsr & 0xF00:
+        if old_dsr & 0x100:
+            selector = (old_dsr >> 9) & 7
+            t_bit = choices[selector]
+            if selector == 3 and overflow and (sr & 2):
+                t_bit = 1
+            cpu.regs['sr'] = (sr & ~1) | t_bit
         mirror = overflow if mirror_overflow is None else mirror_overflow
+        dsr &= ~0xF000
         dsr |= ((int(mirror) << 12) | (negative << 13) |
                 (zero << 14) | (gt << 15))
     cpu.regs['dsr'] = dsr
@@ -472,12 +473,14 @@ def _execute_standalone_pop(cpu, word):
             dc = choices[(dsr >> 1) & 7]
             dsr = ((dsr & ~0xF1) | (effective_overflow << 4) |
                    (negative << 5) | (zero << 6) | (gt << 7) | dc)
-            if dsr & 0x100:
-                selector = (dsr >> 9) & 7
-                t_bit = choices[selector]
-                if selector == 3 and overflow and (cpu.regs['sr'] & 2):
-                    t_bit = 1
-                cpu.regs['sr'] = (cpu.regs['sr'] & ~1) | t_bit
+            if dsr & 0xF00:
+                if dsr & 0x100:
+                    selector = (dsr >> 9) & 7
+                    t_bit = choices[selector]
+                    if selector == 3 and overflow and (cpu.regs['sr'] & 2):
+                        t_bit = 1
+                    cpu.regs['sr'] = (cpu.regs['sr'] & ~1) | t_bit
+                dsr &= ~0xF000
                 dsr |= ((int(overflow) << 12) | (negative << 13) |
                         (zero << 14) | (gt << 15))
             cpu.regs['dsr'] = dsr
@@ -502,9 +505,11 @@ def _execute_standalone_pop(cpu, word):
             dsr = cpu.regs['dsr']
             condition = int(((dsr >> 1) & 7) in (2, 5))
             dsr = (dsr & ~0xF1) | 0x40 | condition
-            if dsr & 0x100:
-                selector = (dsr >> 9) & 7
-                cpu.regs['sr'] = (cpu.regs['sr'] & ~1) | int(selector in (2, 5))
+            if dsr & 0xF00:
+                if dsr & 0x100:
+                    selector = (dsr >> 9) & 7
+                    cpu.regs['sr'] = (cpu.regs['sr'] & ~1) | int(selector in (2, 5))
+                dsr &= ~0xF000
                 dsr |= 0x4000
             cpu.regs['dsr'] = dsr
         cpu.pc = _u32(cpu.pc + 4)
@@ -566,11 +571,13 @@ def _execute_standalone_pop(cpu, word):
             dsr = cpu.regs['dsr']
             condition = (0, negative, zero, 0, 0, 0, 0, 0)[(dsr >> 1) & 7]
             dsr = (dsr & ~0xf1) | (negative << 5) | (zero << 6) | condition
-            if dsr & 0x100:
-                selector = (dsr >> 9) & 7
-                if selector < 3:
-                    t_bit = (0, negative, zero)[selector]
-                    cpu.regs['sr'] = (cpu.regs['sr'] & ~1) | t_bit
+            if dsr & 0xF00:
+                if dsr & 0x100:
+                    selector = (dsr >> 9) & 7
+                    if selector < 3:
+                        t_bit = (0, negative, zero)[selector]
+                        cpu.regs['sr'] = (cpu.regs['sr'] & ~1) | t_bit
+                dsr &= ~0xF000
                 dsr |= (negative << 13) | (zero << 14)
             cpu.regs['dsr'] = dsr
         cpu.pc = _u32(cpu.pc + 4)
@@ -771,11 +778,23 @@ def _dsp_pcmp(cpu, word):
     """Compare Sx - Sy and update the arithmetic flags without writeback."""
     if word & 0xF:
         return False
+    sx = DSP_SXLOAD_TABLE[(word >> 6) & 3]
+    sy = DSP_SYLOAD_TABLE[(word >> 4) & 3]
+    sx_value, sx_guard = _dsp_load40(cpu, sx)
+    sy_value, sy_guard = _dsp_load40(cpu, sy)
+    sx_signed = (sx_guard << 32) | sx_value
+    sy_signed = (sy_guard << 32) | sy_value
+    if sx_signed & (1 << 39):
+        sx_signed -= 1 << 40
+    if sy_signed & (1 << 39):
+        sy_signed -= 1 << 40
     value, guard, carry, _ = _dsp_add_sub40(cpu, word, subtract=True)
     value, guard, overflow = _dsp_sat40(value, guard, bool(cpu.regs['sr'] & 2))
     negative = int(bool(guard & 0x80))
     zero = int(guard == 0 and value == 0)
-    gt, ge = _dsp_arith_gt_ge(value, guard)
+    # A 40-bit subtraction can wrap at the guard boundary. GT and GE
+    # describe the signed comparison, not the sign of the wrapped result.
+    gt, ge = int(sx_signed > sy_signed), int(sx_signed >= sy_signed)
     _dsp_write_flags(cpu, carry, negative, zero, overflow, gt, ge)
     cpu.pc = _u32(cpu.pc + 4)
     return True
@@ -1196,6 +1215,8 @@ def handle_dsp_transfer(cpu, word: int) -> bool:
         cpu.regs[n] = cpu.regs[name]
     elif action == 'load_reg':
         cpu.regs[name] = cpu.regs[n]
+        if name == 'a0':
+            cpu.regs['a0g'] = 0xFFFFFFFF if cpu.regs[n] & 0x80000000 else 0
     elif action == 'store_mem':
         address = _u32(cpu.regs[n] - 4)
         cpu.mem.write32(address, cpu.regs[name])
@@ -1204,6 +1225,8 @@ def handle_dsp_transfer(cpu, word: int) -> bool:
         address = cpu.regs[n]
         value = cpu.mem.read32(address)
         cpu.regs[name] = value
+        if name == 'a0':
+            cpu.regs['a0g'] = 0xFFFFFFFF if value & 0x80000000 else 0
         cpu.regs[n] = _u32(address + 4)
     cpu.pc = _u32(cpu.pc + 2)
     return True

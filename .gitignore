@@ -5,3 +5,5 @@ sh4cc
 bare_metal
 test_output
 asm
+processors
+middleware-study

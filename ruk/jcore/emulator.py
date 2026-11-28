@@ -1860,7 +1860,8 @@ class Emulator:
         RS = PC + 4 + (disp * 2)  (PC is the address of the LDRS instruction)
         """
         pc = self.cpu.pc & 0xFFFFFFFF
-        self.cpu.regs['rs'] = _u32(pc + 4 + (d * 2))
+        disp = (d & 0xff) - (0x100 if d & 0x80 else 0)
+        self.cpu.regs['rs'] = _u32(pc + 4 + (disp * 2))
         self.cpu.pc = _u32(self.cpu.pc + 2)
 
     def LDRE_DISP(self, d: int):
@@ -1870,7 +1871,8 @@ class Emulator:
         RE = PC + 4 + (disp * 2)
         """
         pc = self.cpu.pc & 0xFFFFFFFF
-        self.cpu.regs['re'] = _u32(pc + 4 + (d * 2))
+        disp = (d & 0xff) - (0x100 if d & 0x80 else 0)
+        self.cpu.regs['re'] = _u32(pc + 4 + (disp * 2))
         self.cpu.pc = _u32(self.cpu.pc + 2)
 
     def LDRC_IMM(self, d: int):
