@@ -34,6 +34,11 @@ class EDLServices:
         self.calls = Counter()
         self.events = deque()
         self.edl_events = deque()
+        self.event_plan = {}
+        self.event_polls = 0
+        self.held_keys = set()
+        self.pressed_keys = set()
+        self.released_keys = set()
         self.text_log = []
         self.trace = deque(maxlen=64)
         self.addresses = {}
@@ -47,6 +52,30 @@ class EDLServices:
         for name in self.EDL + self.SHELL + self.GINT + ('dispatcher',):
             self.addresses[name] = self.STUB + 4 * len(self.addresses)
             self.handlers[self.addresses[name]] = name
+
+    def schedule_event(self, poll, kind, key=0, x=0, y=0, time=0):
+        if not (poll >= 1 and 0 <= kind <= 7 and 0 <= key <= 255 and
+                0 <= x <= 65535 and 0 <= y <= 65535 and 0 <= time <= 65535):
+            raise ValueError('Invalid Gint event')
+        if poll in self.event_plan:
+            raise ValueError('Duplicate event poll')
+        self.event_plan[poll] = struct.pack('>HBBHH', time, kind, key, x, y)
+
+    def poll_event(self, blocking):
+        self.event_polls += 1
+        if self.event_polls in self.event_plan:
+            self.events.append(self.event_plan.pop(self.event_polls))
+        if not self.events and blocking:
+            raise EDLServiceError('Guest is waiting for a Gint event')
+        event = self.events.popleft() if self.events else bytes(8)
+        kind, key = event[2] & 7, event[3]
+        if kind == 1:
+            self.held_keys.add(key)
+            self.pressed_keys.add(key)
+        elif kind == 2:
+            self.held_keys.discard(key)
+            self.released_keys.add(key)
+        return struct.unpack('>II', event)
 
     def resolve(self, name):
         if name not in self.GINT:
@@ -269,15 +298,20 @@ class EDLServices:
             elif name == '_rtc_ticks':
                 return self.steps // 1000
             elif name in ('_pollevent', '_waitevent'):
-                if name == '_waitevent' and not self.events:
-                    raise EDLServiceError('Guest is waiting for a Gint event')
-                event = self.events.popleft() if self.events else bytes(8)
-                return struct.unpack('>II', event)
+                return self.poll_event(name == '_waitevent')
             elif name in ('_clearevents', '_cleareventflips'):
                 if name == '_clearevents':
                     self.events.clear()
-            elif name in ('_keydown', '_keypressed', '_keyreleased', '_edl_gint_cleanup'):
-                pass
+                self.pressed_keys.clear()
+                self.released_keys.clear()
+            elif name == '_keydown':
+                return int(a in self.held_keys)
+            elif name == '_keypressed':
+                return int(a in self.pressed_keys)
+            elif name == '_keyreleased':
+                return int(a in self.released_keys)
+            elif name == '_edl_gint_cleanup':
+                self.held_keys.clear()
             elif name == '_edl_native_dgetpixel':
                 return self.pixel(signed(a), signed(b))
             elif name == '_edl_native_dsubimage':
