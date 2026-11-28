@@ -22,6 +22,7 @@ class EXWord:
         self.rs = self._region(0xf8000000, 0x10000, rs, 'RS')
         self.il = self._region(0xe5200000, 0x4000, il, 'ILRAM')
         self.cpu = CPU(self.mem, start_pc=self.arena_start, debug=debug)
+        self.cpu.strict_execution = True
         self.cpu.mmu = MMU(self.cpu, self.mem)
         self.cpu.mem = self.cpu.mmu
         self.cpu.regs['sr'] = 0x400000f0
