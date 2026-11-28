@@ -117,6 +117,8 @@ def main():
     parser.add_argument('--watch-address', type=lambda x: int(x, 0), action='append', default=[])
     parser.add_argument('--trace-limit', type=int, default=128)
     parser.add_argument('--framebuffer', type=Path)
+    parser.add_argument('--events', type=Path)
+    parser.add_argument('--edl-key', type=int, action='append', default=[])
     args = parser.parse_args()
     if args.max_steps <= 0 or args.trace_limit < 0:
         parser.error('Invalid instruction or trace limit')
@@ -127,6 +129,11 @@ def main():
     machine = EXWord(**{k: getattr(args, k).read_bytes() if getattr(args, k) else None
                         for k in ('rom', 'ram', 'rs', 'il')})
     services = EDLServices(machine, args.root or args.edl.parent, args.edl, args.script, args.arg)
+    if args.events:
+        for event in json.loads(args.events.read_text()):
+            services.schedule_event(**event)
+    for key in args.edl_key:
+        services.edl_events.append(key.to_bytes(4, 'big') + bytes(8))
     symbols = run_edl(machine, args.edl, services)
     try:
         result, steps, hits = run(machine, services, symbols, args.max_steps, args.trace_symbol,
