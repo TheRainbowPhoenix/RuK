@@ -1,4 +1,5 @@
 import io
+from contextlib import redirect_stderr
 from pathlib import Path
 import struct
 import tempfile
@@ -83,6 +84,34 @@ class EDLTests(unittest.TestCase):
             self.assertTrue(services.dispatch())
             self.assertEqual(cpu.regs[0], 0x12340115)
             self.assertEqual(cpu.regs[1], 0x00010002)
+
+
+    def test_watched_delay_slot_fault(self):
+        machine = EXWord()
+        with tempfile.TemporaryDirectory() as root:
+            edl = Path(root) / 'test.edl'
+            data = bytearray(fixture())
+            struct.pack_into('>HH', data, 0x82, 0x000b, 0x6012)
+            edl.write_bytes(data)
+            services = EDLServices(machine, root, edl, output=io.StringIO())
+            symbols = run_edl(machine, edl, services)
+            machine.cpu.regs[1] = 0x10200000
+            with redirect_stderr(io.StringIO()), self.assertRaises(RuntimeError):
+                run(machine, services, symbols, 100, watch_addresses=(0x10200000,))
+            self.assertEqual(services.memory_trace.watch_hits['0x10200000'], 1)
+            self.assertEqual(machine.cpu.tea, 0x10200000)
+
+    def test_scheduled_key_events(self):
+        machine = EXWord()
+        with tempfile.TemporaryDirectory() as root:
+            services = EDLServices(machine, root, 'test.edl', output=io.StringIO())
+            services.schedule_event(1, 1, key=0x74, time=1)
+            services.schedule_event(3, 2, key=0x74, time=2)
+            self.assertEqual(services.poll_event(False), (0x00010174, 0))
+            self.assertIn(0x74, services.held_keys)
+            self.assertEqual(services.poll_event(False), (0, 0))
+            self.assertEqual(services.poll_event(False), (0x00020274, 0))
+            self.assertNotIn(0x74, services.held_keys)
 
 
 if __name__ == '__main__':
