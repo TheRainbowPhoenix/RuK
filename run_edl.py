@@ -7,6 +7,7 @@ import sys
 from ruk.exword import EXWord
 from ruk.jcore.edl import run_edl
 from ruk.jcore.edl_hle import EDLServices
+from ruk.jcore.instruction_profile import InstructionProfile
 
 
 class MemoryTrace:
@@ -48,7 +49,7 @@ class MemoryTrace:
 
 
 def run(machine, services, symbols, max_steps, trace_symbol=None,
-        trace_memory=False, watch_addresses=(), trace_limit=128):
+        trace_memory=False, watch_addresses=(), trace_limit=128, profile=None):
     cpu = machine.cpu
     recent = deque(maxlen=32)
     target = symbols.get(trace_symbol) if trace_symbol else None
@@ -60,6 +61,8 @@ def run(machine, services, symbols, max_steps, trace_symbol=None,
     services.memory_trace = memory_trace
     if memory_trace:
         cpu.mem._access = memory_trace.access
+    if profile:
+        profile.attach()
     try:
         for step in range(max_steps):
             services.steps = step
@@ -77,7 +80,10 @@ def run(machine, services, symbols, max_steps, trace_symbol=None,
                     print(json.dumps({'event': 'trace', 'step': step, 'pc': hex(pc),
                                       'regs': [hex(cpu.regs[i]) for i in range(16)]}),
                           file=sys.stderr)
-            if not services.dispatch():
+            if services.dispatch():
+                if profile:
+                    profile.barrier()
+            else:
                 if not machine.arena_start <= pc < machine.arena_end:
                     raise RuntimeError(f'Unexpected execution outside payload at {pc:#x}')
                 if not machine.stack_start < cpu.regs[15] <= machine.stack_end:
@@ -97,6 +103,8 @@ def run(machine, services, symbols, max_steps, trace_symbol=None,
                           'services': list(services.trace)}), file=sys.stderr)
         raise
     finally:
+        if profile:
+            profile.detach()
         if memory_trace:
             cpu.mem._access = memory_trace.original
 
@@ -117,10 +125,15 @@ def main():
     parser.add_argument('--watch-address', type=lambda x: int(x, 0), action='append', default=[])
     parser.add_argument('--trace-limit', type=int, default=128)
     parser.add_argument('--framebuffer', type=Path)
+    parser.add_argument('--profile', type=Path)
+    parser.add_argument('--pipeline', action='store_true')
+    parser.add_argument('--profile-top', type=int, default=50)
     parser.add_argument('--events', type=Path)
     parser.add_argument('--edl-key', type=int, action='append', default=[])
     args = parser.parse_args()
-    if args.max_steps <= 0 or args.trace_limit < 0:
+    if args.pipeline and not args.profile:
+        parser.error('--pipeline requires --profile')
+    if args.max_steps <= 0 or args.trace_limit < 0 or args.profile_top <= 0:
         parser.error('Invalid instruction or trace limit')
     if args.trace_memory and not args.trace_symbol:
         parser.error('--trace-memory requires --trace-symbol')
@@ -135,10 +148,16 @@ def main():
     for key in args.edl_key:
         services.edl_events.append(key.to_bytes(4, 'big') + bytes(8))
     symbols = run_edl(machine, args.edl, services)
+    profile = InstructionProfile(machine.cpu, symbols, args.pipeline) if args.profile else None
     try:
         result, steps, hits = run(machine, services, symbols, args.max_steps, args.trace_symbol,
-                                  args.trace_memory, args.watch_address, args.trace_limit)
+                                  args.trace_memory, args.watch_address, args.trace_limit, profile)
     finally:
+        if profile:
+            report = profile.report(args.profile_top)
+            report['host_calls'] = dict(services.calls)
+            report['display_refreshes'] = services.present_count
+            args.profile.write_text(json.dumps(report, indent=2) + '\n')
         if args.framebuffer:
             args.framebuffer.write_bytes(services.framebuffer)
     print(json.dumps({'event': 'return', 'result': result, 'steps': steps,
