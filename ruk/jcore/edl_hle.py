@@ -1,5 +1,4 @@
 from collections import Counter, deque
-from datetime import datetime, timezone
 from pathlib import Path
 import struct
 import sys
@@ -34,6 +33,8 @@ class EDLServices:
         self.output = output or sys.stdout
         self.calls = Counter()
         self.events = deque()
+        self.edl_events = deque()
+        self.text_log = []
         self.trace = deque(maxlen=64)
         self.addresses = {}
         self.handlers = {}
@@ -225,6 +226,7 @@ class EDLServices:
                 self.rect(signed(a), signed(b), signed(c), signed(d), self.arg(4))
             elif name == 'text':
                 text = self.cstring(d)
+                self.text_log.append(text)
                 if self.script is None:
                     self.emit(text + '\n')
             elif name == 'present':
@@ -263,14 +265,14 @@ class EDLServices:
             elif name == 'status':
                 self.write(a, struct.pack('>HBBBBBb', 2025, 1, 1, 0, 0, 0, 1))
             elif name == '_rtc_get_time':
-                self.write(a, struct.pack('>HBBBBBBB', 2025, 3, 0, 1, 0, 0, 0, 0))
+                self.write(a, struct.pack('>HBBBBBBBx', 2025, 3, 1, 1, 0, 0, 0, 0))
             elif name == '_rtc_ticks':
                 return self.steps // 1000
             elif name in ('_pollevent', '_waitevent'):
                 if name == '_waitevent' and not self.events:
                     raise EDLServiceError('Guest is waiting for a Gint event')
                 event = self.events.popleft() if self.events else bytes(8)
-                self.write(self.cpu.regs[2], event)
+                return struct.unpack('>II', event)
             elif name in ('_clearevents', '_cleareventflips'):
                 if name == '_clearevents':
                     self.events.clear()
@@ -289,13 +291,13 @@ class EDLServices:
                         self.pixel(signed(a) + x, signed(b) + y,
                                    self.mem.read16(data + (sy + y) * stride + (sx + x) * 2))
             elif name in ('wait', 'wait_timeout'):
-                if not self.events:
+                if not self.edl_events:
                     if name == 'wait_timeout' and b:
                         self.words(a, 0, 0, 0)
                     else:
                         raise EDLServiceError('Guest is waiting for an EDL event')
                 else:
-                    self.write(a, self.events.popleft())
+                    self.write(a, self.edl_events.popleft())
             elif name == 'tty_size':
                 self.words(a, 66)
                 self.words(b, 24)
@@ -313,6 +315,9 @@ class EDLServices:
         if name is None:
             return False
         result = self.invoke(name)
-        self.cpu.regs[0] = result & 0xffffffff
+        if isinstance(result, tuple):
+            self.cpu.regs[0], self.cpu.regs[1] = result
+        else:
+            self.cpu.regs[0] = result & 0xffffffff
         self.cpu.pc = self.cpu.regs['pr']
         return True
