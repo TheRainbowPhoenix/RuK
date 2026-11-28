@@ -1,5 +1,5 @@
 import argparse
-from collections import deque
+from collections import Counter, deque
 import json
 from pathlib import Path
 import sys
@@ -9,13 +9,57 @@ from ruk.jcore.edl import run_edl
 from ruk.jcore.edl_hle import EDLServices
 
 
-def run(machine, services, symbols, max_steps, trace_symbol=None):
+class MemoryTrace:
+    def __init__(self, cpu, services, target, watches, limit):
+        self.cpu = cpu
+        self.services = services
+        self.target = target
+        self.watches = tuple(watches)
+        self.limit = limit
+        self.counts = Counter()
+        self.watch_hits = Counter({hex(address): 0 for address in watches})
+        self.logged = 0
+        self.original = cpu.mem._access
+
+    def access(self, address, size, kind, value=None):
+        pc = self.cpu.pc
+        address &= 0xffffffff
+        watched = [w for w in self.watches if address <= w < address + size // 8]
+        in_target = self.target and self.target[0] <= pc < self.target[0] + self.target[1]
+        if kind == 'fetch' and not watched or not in_target and not watched:
+            return self.original(address, size, kind, value)
+        if in_target:
+            self.counts[kind] += 1
+        for w in watched:
+            self.watch_hits[hex(w)] += 1
+        record = {'event': 'memory', 'step': self.services.steps, 'pc': hex(pc),
+                  'address': hex(address), 'bits': size, 'kind': kind}
+        try:
+            result = self.original(address, size, kind, value)
+            record['value'] = hex(value if kind == 'write' else result)
+            return result
+        except Exception as exc:
+            record['error'] = str(exc)
+            raise
+        finally:
+            if watched or self.logged < self.limit or 'error' in record:
+                print(json.dumps(record), file=sys.stderr)
+                self.logged += 1
+
+
+def run(machine, services, symbols, max_steps, trace_symbol=None,
+        trace_memory=False, watch_addresses=(), trace_limit=128):
     cpu = machine.cpu
     recent = deque(maxlen=32)
     target = symbols.get(trace_symbol) if trace_symbol else None
     if trace_symbol and target is None:
         raise ValueError(f'Unknown trace symbol: {trace_symbol}')
     hits = 0
+    memory_trace = MemoryTrace(cpu, services, target if trace_memory else None,
+                               watch_addresses, trace_limit) if trace_memory or watch_addresses else None
+    services.memory_trace = memory_trace
+    if memory_trace:
+        cpu.mem._access = memory_trace.access
     try:
         for step in range(max_steps):
             services.steps = step
@@ -29,7 +73,7 @@ def run(machine, services, symbols, max_steps, trace_symbol=None):
             recent.append((pc, cpu.regs[15], cpu.regs['pr']))
             if target and target[0] <= pc < target[0] + target[1]:
                 hits += 1
-                if hits <= 128:
+                if hits <= trace_limit:
                     print(json.dumps({'event': 'trace', 'step': step, 'pc': hex(pc),
                                       'regs': [hex(cpu.regs[i]) for i in range(16)]}),
                           file=sys.stderr)
@@ -52,6 +96,9 @@ def run(machine, services, symbols, max_steps, trace_symbol=None):
                           'recent': [[hex(v) for v in row] for row in recent],
                           'services': list(services.trace)}), file=sys.stderr)
         raise
+    finally:
+        if memory_trace:
+            cpu.mem._access = memory_trace.original
 
 
 def main():
@@ -66,22 +113,33 @@ def main():
     parser.add_argument('--il', type=Path)
     parser.add_argument('--max-steps', type=int, default=100_000_000)
     parser.add_argument('--trace-symbol')
+    parser.add_argument('--trace-memory', action='store_true')
+    parser.add_argument('--watch-address', type=lambda x: int(x, 0), action='append', default=[])
+    parser.add_argument('--trace-limit', type=int, default=128)
     parser.add_argument('--framebuffer', type=Path)
     args = parser.parse_args()
-    if args.max_steps <= 0:
-        parser.error('--max-steps must be positive')
+    if args.max_steps <= 0 or args.trace_limit < 0:
+        parser.error('Invalid instruction or trace limit')
+    if args.trace_memory and not args.trace_symbol:
+        parser.error('--trace-memory requires --trace-symbol')
+    if any(not 0 <= address <= 0xffffffff for address in args.watch_address):
+        parser.error('Watch address outside 32-bit range')
     machine = EXWord(**{k: getattr(args, k).read_bytes() if getattr(args, k) else None
                         for k in ('rom', 'ram', 'rs', 'il')})
     services = EDLServices(machine, args.root or args.edl.parent, args.edl, args.script, args.arg)
     symbols = run_edl(machine, args.edl, services)
     try:
-        result, steps, hits = run(machine, services, symbols, args.max_steps, args.trace_symbol)
+        result, steps, hits = run(machine, services, symbols, args.max_steps, args.trace_symbol,
+                                  args.trace_memory, args.watch_address, args.trace_limit)
     finally:
         if args.framebuffer:
             args.framebuffer.write_bytes(services.framebuffer)
     print(json.dumps({'event': 'return', 'result': result, 'steps': steps,
                       'trace_hits': hits, 'calls': dict(services.calls),
-                      'presents': services.present_count}), file=sys.stderr)
+                      'presents': services.present_count,
+                      'memory_trace': dict(services.memory_trace.counts) if services.memory_trace else {},
+                      'watch_hits': dict(services.memory_trace.watch_hits) if services.memory_trace else {}}),
+          file=sys.stderr)
     return 0 if result == 0 else 1
 
 
