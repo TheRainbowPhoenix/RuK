@@ -74,6 +74,8 @@ def _exec_delay_slot(cpu, delay_slot_pc: int, branch_target: int, prefetched=Non
     except (NotImplementedError, MMUFault):
         raise
     except Exception:
+        if getattr(cpu, "strict_execution", False):
+            raise
         # If the delay slot fails (e.g. invalid opcode), just advance PC.
         cpu.pc = _u32(cpu.pc + 2)
     # Overwrite PC with the branch target (the delay slot's PC change
