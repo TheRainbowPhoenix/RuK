@@ -21,7 +21,8 @@ class EDLServices:
             '_pollevent', '_rtc_get_time', '_edl_native_dgetpixel',
             '_edl_native_dsubimage', '_keypressed', '_rtc_ticks',
             '_cleareventflips', '_keyreleased', '_edl_native_dpixel', '_edl_native_dline',
-            '_edl_native_dupdate_rect', '_edl_native_touch_fast')
+            '_edl_native_dupdate_rect', '_edl_native_touch_fast',
+            '_edl_native_touch_stabilize')
 
     def __init__(self, machine, root, executable, script=None, args=(), output=None):
         self.machine = machine
@@ -351,6 +352,8 @@ class EDLServices:
                 self.present_count += 1
             elif name == '_edl_native_touch_fast':
                 pass
+            elif name == '_edl_native_touch_stabilize':
+                self.touch_stabilize_level = signed(a)
             elif name == '_edl_native_dgetpixel':
                 return self.pixel(signed(a), signed(b))
             elif name == '_edl_native_dsubimage':
