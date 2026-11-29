@@ -63,7 +63,18 @@ def _exec_delay_slot(cpu, delay_slot_pc: int, branch_target: int, prefetched=Non
     try:
         op_val = prefetched if prefetched is not None else (cpu.mem.fetch16(cpu.pc) if hasattr(cpu.mem, 'fetch16') else cpu.mem.read16(cpu.pc))
         entry = cpu.emulator._dispatch[op_val]
-        if entry is not None:
+        from ruk.jcore.dsp import is_dsp_instruction, handle_dsp_instruction, handle_dsp_transfer
+        dsp_enabled = bool(cpu.regs['sr'] & 0x1000)
+        if dsp_enabled and handle_dsp_transfer(cpu, op_val):
+            pass
+        elif dsp_enabled and is_dsp_instruction(op_val):
+            if not handle_dsp_instruction(cpu, op_val):
+                cpu._deliver_illegal_instruction(_u32(delay_slot_pc - 2), slot=True)
+                return
+        elif not dsp_enabled and is_dsp_instruction(op_val) and entry is None:
+            cpu._deliver_illegal_instruction(_u32(delay_slot_pc - 2), slot=True)
+            return
+        elif entry is not None:
             handler, args = entry
             handler(*args)
         else:
@@ -78,7 +89,8 @@ def _exec_delay_slot(cpu, delay_slot_pc: int, branch_target: int, prefetched=Non
         cpu.pc = _u32(cpu.pc + 2)
     # Overwrite PC with the branch target (the delay slot's PC change
     # is discarded -- that's the point of a delay slot).
-    cpu.pc = _u32(branch_target)
+    if branch_target is not None:
+        cpu.pc = _u32(branch_target)
 
 
 # ---------------------------------------------------------------------------
@@ -1415,7 +1427,7 @@ class Emulator:
             _exec_delay_slot(self.cpu, slot_pc, target)
         else:
             # Not taken: just execute the delay slot and continue
-            _exec_delay_slot(self.cpu, slot_pc, _u32(slot_pc + 2))
+            _exec_delay_slot(self.cpu, slot_pc, None)
 
     def BT(self, d: int):
         """BT disp: if T=1, branch to PC+4+disp*2; else PC+=2."""
@@ -1433,7 +1445,7 @@ class Emulator:
         if self._get_t():
             _exec_delay_slot(self.cpu, slot_pc, target)
         else:
-            _exec_delay_slot(self.cpu, slot_pc, _u32(slot_pc + 2))
+            _exec_delay_slot(self.cpu, slot_pc, None)
 
     def BRA(self, d: int):
         """BRA disp: branch always with delay slot."""

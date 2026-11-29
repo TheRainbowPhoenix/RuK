@@ -496,13 +496,13 @@ class CPU:
             self.pc = (vbr + 0x100) & 0xFFFFFFFF
         self.is_sleeping = False
 
-    def _deliver_illegal_instruction(self, fault_pc: int):
+    def _deliver_illegal_instruction(self, fault_pc: int, *, slot=False):
         """Enter the SH-4/SH4AL general exception vector for an illegal opcode."""
         self._ldst = False
         self.spc = fault_pc & 0xffffffff
         self.ssr = self.regs['sr']
         self.sgr = self.regs[15]
-        self.expevt = 0x180
+        self.expevt = 0x1a0 if slot else 0x180
         self.regs['sr'] = self.ssr | SR_MD | SR_BL | SR_RB
         self.pc = (self.regs['vbr'] + 0x100) & 0xffffffff
         self.is_sleeping = False
