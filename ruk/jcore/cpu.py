@@ -340,6 +340,9 @@ class CPU:
     def __init__(self, mem: MemoryMap, start_pc: int, *, debug=False):
         self.ebreak = False
         self.debug = debug
+        # Optional, partial reproduction of CPU73050 simulator shift quirks.
+        self.dlsim_compat = False
+        self.dsp_cpu73050_y0_guard_slot = 0
         self.pc = start_pc & 0xFFFFFFFF
         self._start_pc = start_pc
         self._ldst = False

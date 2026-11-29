@@ -511,7 +511,7 @@ def _execute_standalone_pop(cpu, word):
                 if dsr & 0x100:
                     selector = (dsr >> 9) & 7
                     cpu.regs['sr'] = (cpu.regs['sr'] & ~1) | int(selector in (2, 5))
-                dsr &= ~0xF000
+                # Sdsha merges mirror bits into the existing DSR state.
                 dsr |= 0x4000
             cpu.regs['dsr'] = dsr
         cpu.pc = _u32(cpu.pc + 4)
@@ -632,7 +632,8 @@ def _execute_standalone_pop(cpu, word):
             _dsp_store40(cpu, dg, product, product_guard)
             _dsp_store40(cpu, du, 0, 0)
             # The cleared Du drives the flags, like a standalone PCLR.
-            _dsp_write_flags(cpu, 0, 0, 1, False, *_dsp_arith_gt_ge(0, 0))
+            _dsp_write_flags(cpu, 0, 0, 1, False, *_dsp_arith_gt_ge(0, 0),
+                             preserve_mirrors=True)
             cpu.pc = _u32(cpu.pc + 4)
             return True
         if top in (0x6, 0x7):
@@ -641,25 +642,35 @@ def _execute_standalone_pop(cpu, word):
             sf = DSP_SF_TABLE[(word >> 8) & 3]
             product, product_guard = _dsp_pmuls_product(cpu, se, sf)
             result, result_guard, carry, _ = _dsp_add_sub40(
-                cpu, word, subtract=(top == 0x6), with_carry=False)
-            value, guard, overflow = _dsp_sat40(
-                result, result_guard, bool(cpu.regs['sr'] & 2))
+                cpu, word, subtract=(top == 0x6), with_carry=False,
+                sign_extend_sx=(top == 0x7))
+            sx = _dsp_load_pair(cpu, DSP_SXLOAD_TABLE[(word >> 6) & 3])
+            sy = _dsp_load_pair(cpu, DSP_SYLOAD_TABLE[(word >> 4) & 3])
+            if top == 0x7:
+                # Sdsha's combined PADD uses Sx as a signed 32-bit value,
+                # even when it names an accumulator with a nontrivial guard.
+                sx = (sx & 0xffffffff) | (0xff00000000 if sx & 0x80000000 else 0)
+            sx = sx - (1 << 40) if sx & (1 << 39) else sx
+            sy = sy - (1 << 40) if sy & (1 << 39) else sy
+            exact = sx - sy if top == 0x6 else sx + sy
+            if cpu.regs['sr'] & 2 and not -(1 << 39) <= exact < (1 << 39):
+                value, guard, overflow = ((0x80000000, 0xff, True) if exact < 0
+                                          else (0x7fffffff, 0, True))
+            else:
+                value, guard, overflow = _dsp_sat40(
+                    result, result_guard, bool(cpu.regs['sr'] & 2))
             du = DSP_DU_TABLE[word & 3]
             dg = DSP_DG_TABLE[(word >> 2) & 3]
-            # Unlike every other PADD/PSUB form, the ADD bundle does not
-            # keep a half-carried guard byte: without SR.S a mismatched
-            # guard collapses to the sign of the value.
-            if top == 0x7 and overflow and not cpu.regs['sr'] & 2:
-                guard = 0xFF if value & 0x80000000 else 0
-                overflow = False
             negative = int(bool(guard & 0x80))
             zero = int(guard == 0 and value == 0)
-            gt, ge = _dsp_arith_gt_ge(value, guard)
+            gt, ge = ((int(sx > sy), int(sx >= sy)) if top == 0x6
+                      else _dsp_arith_gt_ge(value, guard))
             # Sdsha commits the product before the PADD/PSUB part, so a
             # shared DU/DG register ends up holding the add/sub result.
             _dsp_store40(cpu, dg, product, product_guard)
             _dsp_store40(cpu, du, value, guard)
-            _dsp_write_flags(cpu, carry, negative, zero, overflow, gt, ge)
+            _dsp_write_flags(cpu, carry, negative, zero, overflow, gt, ge,
+                             preserve_mirrors=True)
             cpu.pc = _u32(cpu.pc + 4)
             return True
     return False
@@ -689,7 +700,7 @@ def _dsp_pmuls_product(cpu, se, sf):
 
 
 def _dsp_add_sub40(cpu, word, subtract, reversed_sources=False,
-                   with_carry=False):
+                   with_carry=False, sign_extend_sx=False):
     """PADD/PSUB/PADDC/PSUBC 40-bit arithmetic.
 
     Sources: Sx (bits 7:6) and Sy (bits 5:4) via the loadable-source
@@ -707,6 +718,8 @@ def _dsp_add_sub40(cpu, word, subtract, reversed_sources=False,
         b_name = DSP_SYLOAD_TABLE[(word >> 4) & 3]
     a_value, a_guard = _dsp_load40(cpu, a_name)
     b_value, b_guard = _dsp_load40(cpu, b_name)
+    if sign_extend_sx:
+        a_guard = 0xff if a_value & 0x80000000 else 0
     dc = (cpu.regs['dsr'] & 1) if with_carry else 0
 
     if subtract:
@@ -764,14 +777,26 @@ def _dsp_padd_psub(cpu, word):
     value, guard, carry, _ = _dsp_add_sub40(
         cpu, word, subtract=subtract, reversed_sources=reversed_sources,
         with_carry=with_carry)
-    value, guard, overflow = _dsp_sat40(value, guard, bool(cpu.regs['sr'] & 2))
+    sx = _dsp_load_pair(cpu, DSP_SXLOAD_TABLE[(word >> 6) & 3])
+    sy = _dsp_load_pair(cpu, DSP_SYLOAD_TABLE[(word >> 4) & 3])
+    sx = sx - (1 << 40) if sx & (1 << 39) else sx
+    sy = sy - (1 << 40) if sy & (1 << 39) else sy
+    a, b = (sy, sx) if reversed_sources else (sx, sy)
+    carry_in = (cpu.regs['dsr'] & 1) if with_carry else 0
+    exact = a - b - carry_in if subtract else a + b + carry_in
+    if cpu.regs['sr'] & 2 and not -(1 << 39) <= exact < (1 << 39):
+        value, guard, overflow = ((0x80000000, 0xff, True) if exact < 0
+                                  else (0x7fffffff, 0, True))
+    else:
+        value, guard, overflow = _dsp_sat40(value, guard, bool(cpu.regs['sr'] & 2))
     negative = int(bool(guard & 0x80))
     zero = int(guard == 0 and value == 0)
-    gt, ge = _dsp_arith_gt_ge(value, guard)
+    gt, ge = int(exact > 0), int(exact >= 0)
     _dsp_store40(cpu, dest, value, guard)
     if conditional == 0:
         _dsp_write_flags(cpu, carry, negative, zero, overflow, gt, ge,
-                         dc_override=carry if with_carry else None)
+                         dc_override=carry if with_carry else None,
+                         preserve_mirrors=True)
     cpu.pc = _u32(cpu.pc + 4)
     return True
 
@@ -975,6 +1000,13 @@ def _dsp_shift_imm(cpu, word, arithmetic):
     wide_flags = None
     if arithmetic:
         pair = _dsp_load_pair(cpu, dest)
+        if (getattr(cpu, 'dlsim_compat', False) and
+                dest == 'y0' and raw_amount >= 64):
+            # CPU73050 mistakenly treats Y0 as guarded here and reads a
+            # non-architectural internal slot. The oracle resets it to zero;
+            # expose it separately because it is not a SuperH register.
+            scratch = getattr(cpu, 'dsp_cpu73050_y0_guard_slot', 0)
+            pair = ((scratch & 0xff) << 32) | (pair & 0xffffffff)
         if 32 < raw_amount < 64:
             value, guard, negative, zero, overflow = _dsp_psha_wide_positive(
                 cpu, pair, raw_amount)
@@ -1000,6 +1032,10 @@ def _dsp_shift_imm(cpu, word, arithmetic):
         int(value == 0 and guard == 0))
     _dsp_write_flags(cpu, carry, negative, zero, overflow,
                      mirror_overflow=mirror, or_merge=arithmetic)
+    if (arithmetic and getattr(cpu, 'dlsim_compat', False)
+            and cpu.regs['dsr'] & 0x100 and (cpu.regs['dsr'] >> 9) & 7 == 1):
+        # CPU73050's T negative selector reads its carry flag instead.
+        cpu.regs['sr'] = (cpu.regs['sr'] & ~1) | carry
     cpu.pc = _u32(cpu.pc + 4)
     return True
 
@@ -1136,13 +1172,11 @@ def classify_dsp_pop(word):
     if opcode <= 0x07:  # PSHL #imm,Dz
         if dz is None:
             return 'reserved'
-        imm = (word >> 4) & 0x3F
-        return 'ok' if imm <= 16 or imm >= 48 else 'reserved'
+        return 'ok'
     if 0x10 <= opcode <= 0x17:  # PSHA #imm,Dz
         if dz is None:
             return 'reserved'
-        raw = (word >> 4) & 0x7F
-        return 'reserved' if 0x21 <= raw <= 0x3F else 'ok'
+        return 'ok'
     if opcode == 0x84:  # PCMP Sx,Sy: bits 3:0 are a reserved field
         return 'ok' if not word & 0xF else 'reserved'
     if 0x81 <= opcode <= 0x83 or 0x91 <= opcode <= 0x93:
