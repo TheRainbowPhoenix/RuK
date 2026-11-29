@@ -191,8 +191,8 @@ def _dsp_sat40(value, guard, saturate):
 
 
 def _dsp_write_flags(cpu, carry, negative, zero, overflow, gt=0, ge=0,
-                     dc_override=None, mirror_overflow=None, or_merge=False,
-                     preserve_mirrors=False):
+                     dc_override=None, mirror_overflow=None,
+                     preserve_mirrors=False, negative_select_carry=False):
     """Update DSR and SR.T after an unconditional P-operation.
 
     The mask-selected flag lands in DSR.DC and N/Z/OF/GT in bits 4-7;
@@ -202,21 +202,22 @@ def _dsp_write_flags(cpu, carry, negative, zero, overflow, gt=0, ge=0,
     follow per-family rules: arithmetic results use the signed 40-bit
     comparison, shifts force both to zero.
 
-    PSHA's shifter ORs its flag contributions into DSR without clearing
-    the previous N/Z/OF bits (or_merge); the arithmetic and unary
-    families replace bits 0 and 4-7 instead.
+    The low result flags replace their previous values. Selected status
+    mirrors can either be preserved or replaced, depending on the handler.
     """
     sr = cpu.regs['sr']
     old_dsr = cpu.regs['dsr']
     effective_overflow = int(overflow and not (sr & 2))
     choices = (carry, negative, zero, effective_overflow, gt, ge, 0, 0)
+    if negative_select_carry:
+        choices = (carry, carry, zero, effective_overflow, gt, ge, 0, 0)
     dc = choices[(old_dsr >> 1) & 7]
     if dc_override is not None:
         # PADDC/PSUBC chain the carry through DSR.DC regardless of mask.
         dc = dc_override
     dsr = ((effective_overflow << 4) | (negative << 5) | (zero << 6) |
            (gt << 7) | dc)
-    dsr |= old_dsr & ~0x1 if or_merge else old_dsr & ~0xF1
+    dsr |= old_dsr & ~0xF1
     if old_dsr & 0xF00:
         if old_dsr & 0x100:
             selector = (old_dsr >> 9) & 7
@@ -236,8 +237,7 @@ def _dsp_psha_clamp(cpu, value, guard, lost, exact):
     """PSHA saturation and overflow.
 
     SR.S clamps when the truncated result's guard byte disagrees with
-    its value sign, or when a left shift lost bits into a negative view
-    (either the truncated guard or the true product being negative);
+    its value sign or a left shift lost bits beyond the 40-bit range;
     the clamp direction follows the true sign of the shift product.
 
     DSR.OF needs a shift to have happened and reports the guard/sign
@@ -247,13 +247,12 @@ def _dsp_psha_clamp(cpu, value, guard, lost, exact):
     bit7_mismatch = bool(guard & 0x80) != bool(value & 0x80000000)
     byte_mismatch = guard != (0xFF if value & 0x80000000 else 0)
     saturate = bool(cpu.regs['sr'] & 2)
-    if saturate and (byte_mismatch or (lost and (exact < 0 or guard & 0x80))):
+    if saturate and (byte_mismatch or lost):
         value = 0x80000000 if exact < 0 else 0x7FFFFFFF
         guard = 0xFF if exact < 0 else 0
-    overflow = (bit7_mismatch or
-                (byte_mismatch and not saturate) or
+    overflow = (bit7_mismatch or byte_mismatch or
                 (lost and (value != 0 or not saturate)))
-    return value, guard, overflow, byte_mismatch or (lost and saturate)
+    return value, guard, overflow, byte_mismatch or lost
 
 
 def _dsp_arith_gt_ge(value, guard):
@@ -913,6 +912,44 @@ def _dsp_psha_pair(pair, amount):
     return None
 
 
+def _dsp_cpu73050_wide_right(cpu, source, amount):
+    """Reproduce the simulator's non-architectural guard-slot read.
+
+    Its four-byte mode-table test mistakenly treats X1/Y0/Y1 as guarded.
+    X1 reads the full Y1 slot; Y0/Y1 read two non-architectural slots.
+    This path is only used for Sdsha-rejected wide right shifts.
+    """
+    if source == 'x1':
+        raw_guard = cpu.regs['y1']
+    elif source == 'y0':
+        raw_guard = getattr(cpu, 'dsp_cpu73050_y0_guard_slot', 0)
+    elif source == 'y1':
+        raw_guard = getattr(cpu, 'dsp_cpu73050_y1_guard_slot', 0)
+    else:
+        return None
+    signed_guard = _i32(raw_guard)
+    distance = 64 - (amount & 0x3f)
+    shift = (distance - 32) & 31
+    value = (signed_guard >> shift) & 0xffffffff
+    guard = (signed_guard >> 8) & 0xff
+    carry = (signed_guard >> (shift - 1)) & 1 if shift else 0
+    exact = _i32(value)
+    return value, guard, carry, False, exact
+
+
+def _dsp_cpu73050_right_clamp(cpu, shifted, conditional=False):
+    """CPU73050 wide-right saturation, including its conditional bypass."""
+    value, guard, carry, lost, exact = shifted
+    if conditional:
+        return value, guard, carry, False, False
+    mismatch = guard != (0xff if value & 0x80000000 else 0)
+    sat = bool(cpu.regs['sr'] & 2)
+    if sat and mismatch:
+        value = 0x80000000 if guard & 0x80 else 0x7fffffff
+        guard = 0xff if guard & 0x80 else 0
+    return value, guard, carry, mismatch, mismatch and not sat
+
+
 def _dsp_psha_wide_positive(cpu, pair, amount, conditional=False):
     """CPU73050's result and flags for the Sdsha-rejected +33..+63 counts."""
     guard = ((pair & 0xffffffff) << (amount - 32)) & 0xff
@@ -962,10 +999,18 @@ def _dsp_pshl_psha(cpu, word, arithmetic):
             carry, mirror = 0, overflow and not (cpu.regs['sr'] & 2)
             wide_flags = (negative, zero)
         else:
-            shifted = _dsp_psha_pair(pair, raw_amount)
-            value, guard, carry, lost, exact = shifted
-            value, guard, overflow, mirror = _dsp_psha_clamp(
-                cpu, value, guard, lost, exact)
+            shifted = (_dsp_cpu73050_wide_right(cpu, src, raw_amount)
+                       if getattr(cpu, 'dlsim_compat', False) and 64 <= raw_amount < 96
+                       else None)
+            if shifted is None:
+                shifted = _dsp_psha_pair(pair, raw_amount)
+            if getattr(cpu, 'dlsim_compat', False) and 64 <= raw_amount < 96:
+                value, guard, carry, overflow, mirror = _dsp_cpu73050_right_clamp(
+                    cpu, shifted, bool(conditional))
+            else:
+                value, guard, carry, lost, exact = shifted
+                value, guard, overflow, mirror = _dsp_psha_clamp(
+                    cpu, value, guard, lost, exact)
     else:
         # PSHL never saturates and never reports overflow.
         shifted = _dsp_shift16((cpu.regs[src] >> 16) & 0xFFFF, raw_amount)
@@ -981,8 +1026,13 @@ def _dsp_pshl_psha(cpu, word, arithmetic):
         negative, zero = wide_flags if wide_flags is not None else (
             int(bool(guard & 0x80)) if arithmetic else int(bool(value & 0x80000000)),
             int(value == 0 and guard == 0))
+        # The simulators disagree on flag merging. Use CPU73050's behavior
+        # only for its compatibility mode and counts Sdsha rejects.
+        fallback = (getattr(cpu, 'dlsim_compat', False) and
+                    ((32 < raw_amount < 96) if arithmetic else (16 < raw_amount < 48)))
         _dsp_write_flags(cpu, carry, negative, zero, overflow,
-                         mirror_overflow=mirror, or_merge=arithmetic)
+                         mirror_overflow=mirror, preserve_mirrors=not fallback,
+                         negative_select_carry=fallback)
     cpu.pc = _u32(cpu.pc + 4)
     return True
 
@@ -1000,23 +1050,23 @@ def _dsp_shift_imm(cpu, word, arithmetic):
     wide_flags = None
     if arithmetic:
         pair = _dsp_load_pair(cpu, dest)
-        if (getattr(cpu, 'dlsim_compat', False) and
-                dest == 'y0' and raw_amount >= 64):
-            # CPU73050 mistakenly treats Y0 as guarded here and reads a
-            # non-architectural internal slot. The oracle resets it to zero;
-            # expose it separately because it is not a SuperH register.
-            scratch = getattr(cpu, 'dsp_cpu73050_y0_guard_slot', 0)
-            pair = ((scratch & 0xff) << 32) | (pair & 0xffffffff)
         if 32 < raw_amount < 64:
             value, guard, negative, zero, overflow = _dsp_psha_wide_positive(
                 cpu, pair, raw_amount)
             carry, mirror = 0, overflow and not (cpu.regs['sr'] & 2)
             wide_flags = (negative, zero)
         else:
-            shifted = _dsp_psha_pair(pair, raw_amount)
-            value, guard, carry, lost, exact = shifted
-            value, guard, overflow, mirror = _dsp_psha_clamp(
-                cpu, value, guard, lost, exact)
+            shifted = (_dsp_cpu73050_wide_right(cpu, dest, raw_amount)
+                       if getattr(cpu, 'dlsim_compat', False) and 64 <= raw_amount < 96
+                       else None)
+            if shifted is None:
+                shifted = _dsp_psha_pair(pair, raw_amount)
+            if getattr(cpu, 'dlsim_compat', False) and 64 <= raw_amount < 96:
+                value, guard, carry, overflow, mirror = _dsp_cpu73050_right_clamp(cpu, shifted)
+            else:
+                value, guard, carry, lost, exact = shifted
+                value, guard, overflow, mirror = _dsp_psha_clamp(
+                    cpu, value, guard, lost, exact)
     else:
         shifted = _dsp_shift16((cpu.regs[dest] >> 16) & 0xFFFF, raw_amount)
         if shifted is None:
@@ -1030,12 +1080,11 @@ def _dsp_shift_imm(cpu, word, arithmetic):
     negative, zero = wide_flags if wide_flags is not None else (
         int(bool(guard & 0x80)) if arithmetic else int(bool(value & 0x80000000)),
         int(value == 0 and guard == 0))
+    fallback = (getattr(cpu, 'dlsim_compat', False) and
+                ((32 < raw_amount < 96) if arithmetic else (16 < raw_amount < 48)))
     _dsp_write_flags(cpu, carry, negative, zero, overflow,
-                     mirror_overflow=mirror, or_merge=arithmetic)
-    if (arithmetic and getattr(cpu, 'dlsim_compat', False)
-            and cpu.regs['dsr'] & 0x100 and (cpu.regs['dsr'] >> 9) & 7 == 1):
-        # CPU73050's T negative selector reads its carry flag instead.
-        cpu.regs['sr'] = (cpu.regs['sr'] & ~1) | carry
+                     mirror_overflow=mirror, preserve_mirrors=not fallback,
+                     negative_select_carry=fallback)
     cpu.pc = _u32(cpu.pc + 4)
     return True
 
