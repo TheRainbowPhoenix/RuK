@@ -20,7 +20,8 @@ class EDLServices:
     GINT = ('_waitevent', '_keydown', '_clearevents', '_edl_gint_cleanup',
             '_pollevent', '_rtc_get_time', '_edl_native_dgetpixel',
             '_edl_native_dsubimage', '_keypressed', '_rtc_ticks',
-            '_cleareventflips', '_keyreleased', '_edl_native_dpixel', '_edl_native_dline')
+            '_cleareventflips', '_keyreleased', '_edl_native_dpixel', '_edl_native_dline',
+            '_edl_native_dupdate_rect', '_edl_native_touch_fast')
 
     def __init__(self, machine, root, executable, script=None, args=(), output=None):
         self.machine = machine
@@ -346,6 +347,10 @@ class EDLServices:
                     self.pixel(signed(a), signed(b), signed(c))
             elif name == '_edl_native_dline':
                 self.line(signed(a), signed(b), signed(c), signed(d), signed(self.arg(4)))
+            elif name == '_edl_native_dupdate_rect':
+                self.present_count += 1
+            elif name == '_edl_native_touch_fast':
+                pass
             elif name == '_edl_native_dgetpixel':
                 return self.pixel(signed(a), signed(b))
             elif name == '_edl_native_dsubimage':
