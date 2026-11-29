@@ -1179,7 +1179,7 @@ class _Assembler:
     _POP_SE = {'x0': 0, 'x1': 1, 'y0': 2, 'a1': 3}
     _POP_SF = {'y0': 0, 'y1': 1, 'x0': 2, 'a1': 3}
     _POP_DG = {'m0': 0, 'm1': 1, 'a0': 2, 'a1': 3}
-    _POP_DU = {'y0': 0, 'm0': 1, 'a0': 2, 'a1': 3}
+    _POP_DU = {'x0': 0, 'y0': 1, 'a0': 2, 'a1': 3}
 
     # second-word opcode bases: two-source and unary (sx form, sy form)
     _POP_BINARY = {'padd': 0xB1, 'psub': 0xA1, 'psubr': 0x85,

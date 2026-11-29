@@ -31,20 +31,20 @@ DSP_SINGLE_DATA_REG_TABLE = [
 ]
 
 # SX register index -> RuK DSP register name (DSPOperationSXReg_Table)
-# Indices 0x2D, 0x2E, 0x27, 0x28 -> y0, y1, a0, a1
-DSP_OP_SX_REG_TABLE = ['y0', 'y1', 'a0', 'a1']
+# Indices 0x2D, 0x2E, 0x27, 0x28 -> x0, x1, a0, a1
+DSP_OP_SX_REG_TABLE = ['x0', 'x1', 'a0', 'a1']
 
 # SY register index -> RuK DSP register name (DSPOperationSYReg_Table)
-# Indices 0x2F, 0x30, 0x2B, 0x2C -> m0, m1, x0, x1
-DSP_OP_SY_REG_TABLE = ['m0', 'm1', 'x0', 'x1']
+# Indices 0x2F, 0x30, 0x2B, 0x2C -> y0, y1, m0, m1
+DSP_OP_SY_REG_TABLE = ['y0', 'y1', 'm0', 'm1']
 
 # DG (destination guard) register -> RuK DSP register name (DSPOperationDGReg_Table)
-# Indices 0x2B, 0x2C, 0x27, 0x28 -> x0, x1, a0, a1
-DSP_OP_DG_REG_TABLE = ['x0', 'x1', 'a0', 'a1']
+# Indices 0x2B, 0x2C, 0x27, 0x28 -> m0, m1, a0, a1
+DSP_OP_DG_REG_TABLE = ['m0', 'm1', 'a0', 'a1']
 
 # DU (destination upper) register -> RuK DSP register name (DSPOperationDUReg_Table)
-# Indices 0x2D, 0x2F, 0x27, 0x28 -> y0, m0, a0, a1
-DSP_OP_DU_REG_TABLE = ['y0', 'm0', 'a0', 'a1']
+# CPU73050 DSPOperationDUReg_Table -> x0, y0, a0, a1
+DSP_OP_DU_REG_TABLE = ['x0', 'y0', 'a0', 'a1']
 
 # Store mode per DSP register (DSPStoreMode_Table, abbreviated):
 #   mode 0 = upper 16 bits (X0/X1/Y0/Y1/M0/M1)  - default
@@ -81,7 +81,7 @@ DSP_SF_TABLE = ('y0', 'y1', 'x0', 'a1')
 DSP_DG_TABLE = ('m0', 'm1', 'a0', 'a1')
 
 # PADD/PSUB Dz in bundles and PCLR Du (bits 1:0): DSPOperationDUReg_Table.
-DSP_DU_TABLE = ('y0', 'm0', 'a0', 'a1')
+DSP_DU_TABLE = ('x0', 'y0', 'a0', 'a1')
 
 
 # ============================================================================
@@ -191,7 +191,8 @@ def _dsp_sat40(value, guard, saturate):
 
 
 def _dsp_write_flags(cpu, carry, negative, zero, overflow, gt=0, ge=0,
-                     dc_override=None, mirror_overflow=None, or_merge=False):
+                     dc_override=None, mirror_overflow=None, or_merge=False,
+                     preserve_mirrors=False):
     """Update DSR and SR.T after an unconditional P-operation.
 
     The mask-selected flag lands in DSR.DC and N/Z/OF/GT in bits 4-7;
@@ -224,7 +225,8 @@ def _dsp_write_flags(cpu, carry, negative, zero, overflow, gt=0, ge=0,
                 t_bit = 1
             cpu.regs['sr'] = (sr & ~1) | t_bit
         mirror = overflow if mirror_overflow is None else mirror_overflow
-        dsr &= ~0xF000
+        if not preserve_mirrors:
+            dsr &= ~0xF000
         dsr |= ((int(mirror) << 12) | (negative << 13) |
                 (zero << 14) | (gt << 15))
     cpu.regs['dsr'] = dsr
@@ -789,13 +791,21 @@ def _dsp_pcmp(cpu, word):
     if sy_signed & (1 << 39):
         sy_signed -= 1 << 40
     value, guard, carry, _ = _dsp_add_sub40(cpu, word, subtract=True)
-    value, guard, overflow = _dsp_sat40(value, guard, bool(cpu.regs['sr'] & 2))
+    exact = sx_signed - sy_signed
+    if cpu.regs['sr'] & 2 and not -(1 << 39) <= exact < (1 << 39):
+        value, guard, overflow = ((0x80000000, 0xff, True) if exact < 0
+                                  else (0x7fffffff, 0, True))
+    else:
+        value, guard, overflow = _dsp_sat40(value, guard, bool(cpu.regs['sr'] & 2))
     negative = int(bool(guard & 0x80))
     zero = int(guard == 0 and value == 0)
     # A 40-bit subtraction can wrap at the guard boundary. GT and GE
     # describe the signed comparison, not the sign of the wrapped result.
     gt, ge = int(sx_signed > sy_signed), int(sx_signed >= sy_signed)
-    _dsp_write_flags(cpu, carry, negative, zero, overflow, gt, ge)
+    # Sdsha's PSUB handler preserves previously set mirror bits. Its PCMP
+    # handler is a stub, so this is an explicitly indirect comparison.
+    _dsp_write_flags(cpu, carry, negative, zero, overflow, gt, ge,
+                     preserve_mirrors=True)
     cpu.pc = _u32(cpu.pc + 4)
     return True
 
@@ -806,8 +816,7 @@ def _dsp_shift16(value16, amount):
     amount is the signed 6-bit shift count.  Positive counts shift left
     with the last bit shifted out as carry; negative counts (bit 5 set)
     shift logically right.  Counts of +-16 return zero with the boundary
-    bit as carry; counts beyond +-16 are rejected. Returns
-    (value16, carry), or None for an unsupported count.
+    bit as carry; CPU73050 returns zero and clear carry beyond that range.
     """
     carry = 0
     if amount & 0x20:
@@ -816,7 +825,7 @@ def _dsp_shift16(value16, amount):
             carry = value16 >> 15
             value16 = 0
         elif n > 16:
-            return None
+            return 0, 0
         else:
             carry = (value16 >> (n - 1)) & 1
             value16 = (value16 >> n) & 0xFFFF
@@ -824,7 +833,7 @@ def _dsp_shift16(value16, amount):
         carry = value16 & 1
         value16 = 0
     elif amount > 16:
-        return None
+        return 0, 0
     elif amount:
         carry = (value16 << amount >> 16) & 1
         value16 = (value16 << amount) & 0xFFFF
@@ -835,8 +844,8 @@ def _dsp_psha_pair(pair, amount):
     """PSHA 40-bit pair shift (Sdsha handler 0x10032700).
 
     pair is (guard << 32) | value; amount is the encoded 7-bit count.
-    Positive counts above 32 are rejected; negative counts down to -64
-    follow the reference handler's guard-byte behavior.
+    Negative counts down to -64 follow the reference handler's guard-byte
+    behavior. Positive counts above 32 are handled separately.
     Returns (value, guard, carry, lost, exact) where lost reports bits
     pushed past bit 39 and exact is the untruncated mathematical shift
     result whose sign selects the saturation direction.
@@ -879,6 +888,19 @@ def _dsp_psha_pair(pair, amount):
     return None
 
 
+def _dsp_psha_wide_positive(cpu, pair, amount, conditional=False):
+    """CPU73050's result and flags for the Sdsha-rejected +33..+63 counts."""
+    guard = ((pair & 0xffffffff) << (amount - 32)) & 0xff
+    negative = int(bool(guard & 0x80))
+    zero = int(guard == 0)
+    overflow = guard != 0
+    value = 0
+    if overflow and cpu.regs['sr'] & 2 and not conditional:
+        value = 0x80000000 if negative else 0x7fffffff
+        guard = 0xff if negative else 0
+    return value, guard, negative, zero, overflow
+
+
 def _dsp_load_pair(cpu, name):
     """(value, guard) -> 40-bit pair for a DSP register source."""
     value, guard = _dsp_load40(cpu, name)
@@ -906,13 +928,19 @@ def _dsp_pshl_psha(cpu, word, arithmetic):
     src = DSP_SXLOAD_TABLE[(word >> 6) & 3]
     count_reg = DSP_SYLOAD_TABLE[(word >> 4) & 3]
     raw_amount = (cpu.regs[count_reg] >> 16) & (0x7F if arithmetic else 0x3F)
+    wide_flags = None
     if arithmetic:
-        shifted = _dsp_psha_pair(_dsp_load_pair(cpu, src), raw_amount)
-        if shifted is None:
-            return False
-        value, guard, carry, lost, exact = shifted
-        value, guard, overflow, mirror = _dsp_psha_clamp(
-            cpu, value, guard, lost, exact)
+        pair = _dsp_load_pair(cpu, src)
+        if 32 < raw_amount < 64:
+            value, guard, negative, zero, overflow = _dsp_psha_wide_positive(
+                cpu, pair, raw_amount, bool(conditional))
+            carry, mirror = 0, overflow and not (cpu.regs['sr'] & 2)
+            wide_flags = (negative, zero)
+        else:
+            shifted = _dsp_psha_pair(pair, raw_amount)
+            value, guard, carry, lost, exact = shifted
+            value, guard, overflow, mirror = _dsp_psha_clamp(
+                cpu, value, guard, lost, exact)
     else:
         # PSHL never saturates and never reports overflow.
         shifted = _dsp_shift16((cpu.regs[src] >> 16) & 0xFFFF, raw_amount)
@@ -925,9 +953,9 @@ def _dsp_pshl_psha(cpu, word, arithmetic):
         mirror = False
     _dsp_store40(cpu, dest, value, guard)
     if conditional == 0:
-        negative = int(bool(guard & 0x80)) if arithmetic \
-            else int(bool(value & 0x80000000))
-        zero = int(value == 0 and guard == 0)
+        negative, zero = wide_flags if wide_flags is not None else (
+            int(bool(guard & 0x80)) if arithmetic else int(bool(value & 0x80000000)),
+            int(value == 0 and guard == 0))
         _dsp_write_flags(cpu, carry, negative, zero, overflow,
                          mirror_overflow=mirror, or_merge=arithmetic)
     cpu.pc = _u32(cpu.pc + 4)
@@ -944,13 +972,19 @@ def _dsp_shift_imm(cpu, word, arithmetic):
     dest = DSP_DZ_TABLE[word & 15]
     if dest is None:
         return False
+    wide_flags = None
     if arithmetic:
-        shifted = _dsp_psha_pair(_dsp_load_pair(cpu, dest), raw_amount)
-        if shifted is None:
-            return False
-        value, guard, carry, lost, exact = shifted
-        value, guard, overflow, mirror = _dsp_psha_clamp(
-            cpu, value, guard, lost, exact)
+        pair = _dsp_load_pair(cpu, dest)
+        if 32 < raw_amount < 64:
+            value, guard, negative, zero, overflow = _dsp_psha_wide_positive(
+                cpu, pair, raw_amount)
+            carry, mirror = 0, overflow and not (cpu.regs['sr'] & 2)
+            wide_flags = (negative, zero)
+        else:
+            shifted = _dsp_psha_pair(pair, raw_amount)
+            value, guard, carry, lost, exact = shifted
+            value, guard, overflow, mirror = _dsp_psha_clamp(
+                cpu, value, guard, lost, exact)
     else:
         shifted = _dsp_shift16((cpu.regs[dest] >> 16) & 0xFFFF, raw_amount)
         if shifted is None:
@@ -961,9 +995,9 @@ def _dsp_shift_imm(cpu, word, arithmetic):
         overflow = False
         mirror = False
     _dsp_store40(cpu, dest, value, guard)
-    negative = int(bool(guard & 0x80)) if arithmetic \
-        else int(bool(value & 0x80000000))
-    zero = int(value == 0 and guard == 0)
+    negative, zero = wide_flags if wide_flags is not None else (
+        int(bool(guard & 0x80)) if arithmetic else int(bool(value & 0x80000000)),
+        int(value == 0 and guard == 0))
     _dsp_write_flags(cpu, carry, negative, zero, overflow,
                      mirror_overflow=mirror, or_merge=arithmetic)
     cpu.pc = _u32(cpu.pc + 4)
@@ -1800,7 +1834,7 @@ def _sy_val(cpu, sy_idx: int) -> int:
 
 def _dz_idx_from_du(sub: int) -> int:
     """Get the Dz internal index from the DU table (for PADD/PSUB/etc.)."""
-    reg_name = DSP_OP_DU_REG_TABLE[sub & 0x3]  # y0, m0, a0, a1
+    reg_name = DSP_OP_DU_REG_TABLE[sub & 0x3]  # x0, y0, a0, a1
     return _DSP_NAME_TO_INDEX[reg_name]
 
 

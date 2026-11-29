@@ -561,8 +561,12 @@ class CPU:
                 # DSP enable can change at runtime; never cache this decision.
                 if not handle_dsp_instruction(self, op_val):
                     self._deliver_illegal_instruction(pre_pc)
-            elif not dsp_enabled and (is_dsp_instruction(op_val) and entry is None
-                                      or (op_val & 0xff00) in (0x8c00, 0x8e00)):
+            elif not dsp_enabled and (
+                    is_dsp_instruction(op_val) and entry is None
+                    or (op_val & 0xff00) in (0x8a00, 0x8c00, 0x8e00)
+                    or (op_val & 0xf0ff) == 0x4034
+                    or entry is None and ((op_val & 0xff00) == 0x8200
+                                          or (op_val & 0xf0ff) == 0x4014)):
                 self._deliver_illegal_instruction(pre_pc)
             elif entry is not None:
                 # Happy path: precomputed (handler, args_tuple).
